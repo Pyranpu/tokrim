@@ -9,6 +9,8 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 #[cfg(unix)]
 use std::os::unix::io::AsRawFd;
+#[cfg(windows)]
+use std::os::windows::io::{AsRawHandle, RawHandle};
 use std::path::PathBuf;
 use std::process::{Command, ExitStatus, Stdio};
 use std::{env, fs};
@@ -41,7 +43,31 @@ pub fn stdout_is_regular_file() -> bool {
     (stat.st_mode & libc::S_IFMT) == libc::S_IFREG
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn handle_is_regular_file(handle: RawHandle) -> bool {
+    const FILE_TYPE_DISK: u32 = 0x0001;
+    const INVALID_HANDLE_VALUE: RawHandle = -1isize as RawHandle;
+
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        return false;
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFileType(h_file: RawHandle) -> u32;
+    }
+
+    // SAFETY: `handle` is non-null and not INVALID_HANDLE_VALUE;
+    // GetFileType is a read-only Win32 query on an OS handle.
+    unsafe { GetFileType(handle) == FILE_TYPE_DISK }
+}
+
+#[cfg(windows)]
+pub fn stdout_is_regular_file() -> bool {
+    handle_is_regular_file(io::stdout().as_raw_handle())
+}
+
+#[cfg(not(any(unix, windows)))]
 pub fn stdout_is_regular_file() -> bool {
     false
 }
@@ -166,4 +192,43 @@ pub fn execute_passthrough(binary_path: &PathBuf, args: &[String]) -> io::Result
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
         .status()
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::handle_is_regular_file;
+
+    use std::os::windows::io::{AsRawHandle, RawHandle};
+    use std::process::{Command, Stdio};
+    use std::{env, fs};
+
+    #[test]
+    fn detects_regular_disk_file_handle() {
+        let path = env::temp_dir().join(format!(
+            "tokrim_tkr006_test_{}_{}.tmp",
+            std::process::id(),
+            fastrand::u64(..)
+        ));
+        let file = fs::File::create(&path).expect("create temp file");
+        let is_file = handle_is_regular_file(file.as_raw_handle());
+        drop(file);
+        let _ = fs::remove_file(&path);
+        assert!(is_file);
+    }
+
+    #[test]
+    fn rejects_null_invalid_and_pipe_handles() {
+        assert!(!handle_is_regular_file(std::ptr::null_mut()));
+        assert!(!handle_is_regular_file(-1isize as RawHandle));
+
+        let mut child = Command::new("cmd")
+            .args(["/C", "echo", "tokrim"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("spawn cmd for pipe handle");
+        let pipe = child.stdout.take().expect("piped stdout");
+        assert!(!handle_is_regular_file(pipe.as_raw_handle()));
+        drop(pipe);
+        let _ = child.wait();
+    }
 }
